@@ -58,6 +58,13 @@ class BaseModuleService:
         rows = store.rows(self.MODULE)
         entry = {"id": max((int(row.get("id", 0)) for row in rows), default=0) + 1}
         entry.update({field: values.get(field) for field in self.LIST_FIELDS})
+        # 业务上附加的标记（归属更正、现场签章、馆外签回项等）也要随登记一起留存，
+        # 否则后续跨模块核对会丢失依据。
+        for field, value in values.items():
+            if field in ("id", "status", "pending", "abnormal"):
+                continue
+            if field not in self.LIST_FIELDS and field not in entry:
+                entry[field] = value
         entry["status"] = self.STATUS_ORDER[0]
         entry["pending"] = True
         entry["abnormal"] = False

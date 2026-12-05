@@ -118,6 +118,12 @@ def restore_pipeline() -> dict[str, Any]:
     return cross.restore_pipeline_status()
 
 
+@cross_router.get("/accept-basis/{accept_id}")
+def accept_basis(accept_id: int) -> dict[str, Any]:
+    """修复验收核对：验收草稿的工序与馆外签回实施依据、现场签章回执。"""
+    return cross.accept_accept_basis(accept_id)
+
+
 @cross_router.get("/preventive")
 def preventive_chain(area: str | None = Query(default=None)) -> dict[str, Any]:
     """预防性保护链路：环境监控 → 虫霉防治 → 文物预警"""

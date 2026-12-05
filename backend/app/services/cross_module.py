@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.services import linking
 from app.store import store
 
 
@@ -33,12 +34,164 @@ def _count_abnormal(module: str) -> int:
 # ── 主修复链路 ─────────────────────────────────────────────────────
 
 
+def accept_accept_basis(accept_id: int) -> dict[str, Any]:
+    """修复验收核对：按验收草稿选的工序，对照馆外签回的实施依据。
+
+    只认实际属于该验收所在藏品的工序；被错列到别人名下、或正在更正归属的
+    工序要单独列出来，不能当成通过验收的依据。能继续办理的工序给出与现场
+    签章相连的回执。
+    """
+    accept = store.find("restore_accept", accept_id)
+    if accept is None:
+        return {"error": f"验收记录 {accept_id} 不存在或已归档"}
+
+    all_plans = _rows("restore_plan")
+    all_artifacts = _rows("artifact_register")
+    processes = _rows("restore_process")
+
+    resolved_plans = linking.resolve_plans(
+        accept.get("关联方案"), all_plans, all_artifacts
+    )
+    artifact = None
+    for candidate in all_artifacts:
+        if any(linking.refers_to_artifact(
+            plan.get("关联藏品"), candidate, all_artifacts) for plan in resolved_plans
+        ):
+            artifact = candidate
+            break
+
+    result: dict[str, Any] = {
+        "accept_id": accept_id,
+        "验收项目": accept.get("验收项目"),
+        "验收标准": accept.get("验收标准"),
+        "artifact": ({"id": artifact["id"], "藏品编号": artifact.get("藏品编号"),
+                      "藏品名称": artifact.get("藏品名称")} if artifact else None),
+        "工序依据": [],
+        # 馆外签回清单里同时正确的本藏品工序和错列的别藏品工序，要分开列示。
+        "可采用工序": [],
+        "退回工序": [],
+        "回执": [],
+    }
+    if artifact is None:
+        result["error"] = "验收的关联方案没有落到任何藏品，无法核对实施依据"
+        return result
+
+    referenced = linking.referenced_processes(accept, processes)
+
+    # 1) 验收草稿/验收项目里真正点到的工序，逐条核对实施依据。
+    for process in referenced:
+        item = {
+            "id": process["id"], "操作步骤": process.get("操作步骤"),
+            "关联方案": process.get("关联方案"), "status": process.get("status"),
+            "归属更正": process.get("归属更正"),
+        }
+        if linking.is_under_reassign(process):
+            item["原因"] = "实施登记正在受理归属更正，不作为本次有效验收依据"
+            result["退回工序"].append(item)
+        elif _belongs_here(process, artifact, all_plans, all_artifacts):
+            item["依据"] = "实际属于本藏品方案的实施记录"
+            result["工序依据"].append(item)
+        else:
+            item["原因"] = "该工序实际属于别的藏品方案，不能算作本次验收依据"
+            result["退回工序"].append(item)
+
+    # 2) 馆外签回的清单逐项核对：能对上本藏品实施记录的才算可采用。
+    for item_text in linking.signed_external_items(accept):
+        basis = [
+            process for process in processes
+            if linking.common_substring_len(item_text, process.get("操作步骤")) >= 4
+            and not linking.is_under_reassign(process)
+            and _belongs_here(process, artifact, all_plans, all_artifacts)
+        ]
+        entry = {"工序": item_text, "现场签章": accept.get("现场签章")}
+        if basis:
+            entry["实施编号"] = [process["id"] for process in basis]
+            entry["依据"] = "馆外签章与现场实施记录一致"
+            result["可采用工序"].append(entry)
+        else:
+            entry["原因"] = "馆外签回的项目在本藏品实施记录中无对应，需退回补办"
+            # 现场签章与回执编号一并留痕，退回项也能查回。
+            for receipt in linking.external_receipts(accept):
+                if linking.text(receipt["工序"]) == item_text and receipt["来源"] == "馆外签回":
+                    entry["来源"] = receipt["来源"]
+                    entry["回执编号"] = receipt["回执编号"]
+                    break
+            result["退回工序"].append(entry)
+
+    # 3) 现场签章/馆外签回/退回补办在记录里各自留痕：采用项出回执，其余归退回。
+    adopted = {linking.text(item["工序"]) for item in result["可采用工序"]}
+    adopted_receipts = [
+        receipt for receipt in linking.external_receipts(accept)
+        if linking.text(receipt["工序"]) in adopted
+        and linking.text(receipt["来源"]) == "馆外签回"
+    ]
+    returned_receipts = [
+        receipt for receipt in linking.external_receipts(accept)
+        if not (linking.text(receipt["工序"]) in adopted
+                and linking.text(receipt["来源"]) == "馆外签回")
+    ]
+    result["回执"] = adopted_receipts
+    for receipt in returned_receipts:
+        result["退回工序"].append(receipt)
+
+    # 已确认旧验收：备注里回指的实施编号要按原单回查，历史与实际采用部分一并带出。
+    audited: list[dict[str, Any]] = []
+    for number in linking.implementation_numbers(accept.get("备注说明")):
+        audit = _process_audit(number)
+        audit["更正中"] = any(
+            process.get("id") == number and linking.is_under_reassign(process)
+            for process in processes
+        )
+        audited.append(audit)
+    if audited:
+        result["备注回查"] = audited
+
+    result["summary"] = {
+        "依据数量": len(result["工序依据"]),
+        "可采用数量": len(result["可采用工序"]),
+        "退回数量": len(result["退回工序"]),
+        "回执数量": len(result["回执"]),
+    }
+    return result
+
+
+def _process_audit(number: int) -> dict[str, Any]:
+    """按实施编号回查原单，返回可核对的最小档案。"""
+    process = linking.locate_process(number, _rows("restore_process"))
+    if process is None:
+        return {"实施编号": number, "找到": False}
+    return {
+        "实施编号": number,
+        "找到": True,
+        "操作步骤": process.get("操作步骤"),
+        "关联方案": process.get("关联方案"),
+        "操作人": process.get("操作人"),
+        "操作日期": process.get("操作日期"),
+        "status": process.get("status"),
+    }
+
+
+def _belongs_here(
+    record: dict[str, Any],
+    artifact: dict[str, Any],
+    all_plans: list[dict[str, Any]],
+    all_artifacts: list[dict[str, Any]],
+) -> bool:
+    """链路里的归属判断，统一走 linking.belongs_to_artifact。"""
+    return linking.belongs_to_artifact(record, artifact, all_plans, all_artifacts)
+
+
 def artifact_restore_chain(artifact_id: str | None = None) -> dict[str, Any]:
     """查询某件文物的完整修复链路：登记 → 病害评估 → 材料分析 → 修复方案 → 修复实施 → 修复验收。"""
     artifacts = _rows("artifact_register")
     if artifact_id:
         artifacts = [a for a in artifacts if str(a.get("id")) == artifact_id
                      or str(a.get("藏品编号")) == artifact_id]
+
+    # 全量方案与实施记录只读一次，供下面的「共用关联判断」复用。
+    all_plans = _rows("restore_plan")
+    all_processes = _rows("restore_process")
+    all_artifacts = _rows("artifact_register")
 
     result: dict[str, Any] = {"artifact_count": len(artifacts), "chains": []}
 
@@ -57,8 +210,7 @@ def artifact_restore_chain(artifact_id: str | None = None) -> dict[str, Any]:
 
         # 病害评估（通过 关联藏品 或 藏品编号 匹配）
         for row in _rows("damage_assess"):
-            ref = row.get("关联藏品", "")
-            if art_name in ref or art_id in ref:
+            if linking.refers_to_artifact(row.get("关联藏品"), artifact, all_artifacts):
                 chain["damage_assess"].append({
                     "id": row["id"], "病害类型": row.get("病害类型"),
                     "病害程度": row.get("病害程度"), "status": row.get("status"),
@@ -66,48 +218,65 @@ def artifact_restore_chain(artifact_id: str | None = None) -> dict[str, Any]:
 
         # 材料分析（通过 分析样品 字段匹配文物名称或编号）
         for row in _rows("material_analysis"):
-            sample = row.get("分析样品", "")
-            if art_name in sample or art_id in sample:
+            if linking.refers_to_artifact(row.get("分析样品"), artifact, all_artifacts):
                 chain["material_analysis"].append({
                     "id": row["id"], "分析方法": row.get("分析方法"),
                     "成分结果": row.get("成分结果"), "status": row.get("status"),
                 })
 
-        # 修复方案
-        for row in _rows("restore_plan"):
-            ref = row.get("关联藏品", "")
-            if art_name in ref or art_id in ref:
-                chain["restore_plan"].append({
-                    "id": row["id"], "修复目标": row.get("修复目标"),
-                    "修复工艺": row.get("修复工艺"), "status": row.get("status"),
-                })
+        # 修复方案：只认「关联藏品」确实指向本藏品的方案
+        artifact_plans = linking.plans_for_artifact(artifact, all_plans, all_artifacts)
+        for plan in artifact_plans:
+            chain["restore_plan"].append({
+                "id": plan["id"], "修复目标": plan.get("修复目标"),
+                "修复工艺": plan.get("修复工艺"), "status": plan.get("status"),
+            })
 
-        # 修复实施
-        for row in _rows("restore_process"):
-            ref = row.get("关联方案", "")
-            for plan in chain["restore_plan"]:
-                if str(row.get("id")) in ref or str(plan.get("id")) in ref:
-                    chain["restore_process"].append({
-                        "id": row["id"], "操作步骤": row.get("操作步骤"),
-                        "操作效果": row.get("操作效果"), "status": row.get("status"),
-                    })
-                    break
-            if not any(str(p.get("id")) in ref for p in chain["restore_plan"]) and (art_name in ref or art_id in ref):
-                chain["restore_process"].append({
-                    "id": row["id"], "操作步骤": row.get("操作步骤"),
-                    "操作效果": row.get("操作效果"), "status": row.get("status"),
-                })
+        seen_process: set[int] = set()
 
-        # 修复验收
+        # 修复实施：只认本藏品方案下的记录，按方案编号精确匹配，且每条只入链一次
+        for row in all_processes:
+            if not _belongs_here(row, artifact, all_plans, all_artifacts):
+                continue
+            row_id = row["id"]
+            if row_id in seen_process:
+                continue
+            seen_process.add(row_id)
+            chain["restore_process"].append({
+                "id": row_id, "操作步骤": row.get("操作步骤"),
+                "操作效果": row.get("操作效果"), "status": row.get("status"),
+            })
+
+        # 修复验收：同样只认本藏品方案下的验收；正在更正归属的记录不得计为有效验收
+        seen_accept: set[int] = set()
         for row in _rows("restore_accept"):
-            ref = row.get("关联方案", "")
-            for plan in chain["restore_plan"]:
-                if str(row.get("id")) in ref or str(plan.get("id")) in ref:
-                    chain["restore_accept"].append({
-                        "id": row["id"], "验收项目": row.get("验收项目"),
-                        "验收结果": row.get("验收结果"), "status": row.get("status"),
-                    })
-                    break
+            if not _belongs_here(row, artifact, all_plans, all_artifacts):
+                continue
+            row_id = row["id"]
+            if row_id in seen_accept:
+                continue
+            seen_accept.add(row_id)
+            item = {
+                "id": row_id, "验收项目": row.get("验收项目"),
+                "验收标准": row.get("验收标准"), "验收结果": row.get("验收结果"),
+                "整改意见": row.get("整改意见"), "备注说明": row.get("备注说明"),
+                "status": row.get("status"),
+            }
+            # 已确认旧验收的备注里若回指实施编号，要按原单回查，不能只留一个数字。
+            numbers = linking.implementation_numbers(row.get("备注说明"))
+            if numbers:
+                item["备注实施编号"] = numbers
+                item["回查实施"] = [
+                    _process_audit(number) for number in numbers
+                ]
+            # 现场签章、馆外签回的采用项与退回补办项都要能查回，随验收一并带出。
+            if any(row.get(k) for k in ("现场签章", "馆外签回采用项", "馆外退回补办项")):
+                item["现场签章"] = row.get("现场签章")
+                item["馆外签回采用项"] = linking.signed_external_items(row)
+                item["馆外退回补办项"] = list(row.get("馆外退回补办项") or [])
+                item["回执编号"] = row.get("回执编号")
+                item["回执"] = linking.external_receipts(row)
+            chain["restore_accept"].append(item)
 
         chain["summary"] = {
             "has_damage": len(chain["damage_assess"]) > 0,
@@ -126,6 +295,8 @@ def artifact_restore_chain(artifact_id: str | None = None) -> dict[str, Any]:
 
 def restore_pipeline_status() -> dict[str, Any]:
     """修复管线全景：从登记到验收的整体统计。"""
+    accepts = _rows("restore_accept")
+    valid_accepts = [row for row in accepts if linking.is_valid_accept(row)]
     return {
         "artifact_register": _count("artifact_register"),
         "artifact_repairing": _count("artifact_register", "修复中"),
@@ -140,9 +311,12 @@ def restore_pipeline_status() -> dict[str, Any]:
         "plan_done": _count("restore_plan", "已完结"),
         "restore_process": _count("restore_process"),
         "process_done": _count("restore_process", "已完成"),
-        "restore_accept": _count("restore_accept"),
-        "accept_pass": _count("restore_accept", "通过"),
-        "accept_fix": _count("restore_accept", "需整改"),
+        "restore_accept": len(accepts),
+        # 只有归属落定、签章齐全的验收才算进有效结果，更正中的记录不计入。
+        "accept_valid": len(valid_accepts),
+        "accept_pass": sum(1 for row in valid_accepts if row.get("status") == "通过"),
+        "accept_fix": sum(1 for row in valid_accepts if row.get("status") == "需整改"),
+        "accept_reassign": len(accepts) - len(valid_accepts),
     }
 
 
